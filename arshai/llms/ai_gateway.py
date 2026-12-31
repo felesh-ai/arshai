@@ -863,7 +863,7 @@ class AIGatewayLLM(BaseLLMClient):
 
             except Exception as e:
                 self._raise_if_configured(e)
-                self.logger.error(f"Error in chat_with_functions turn {current_turn}: {e}")
+                self._log_failure(f"{self._provider_name} chat_with_functions turn {current_turn}", e)
                 return {"llm_response": None, "error": str(e), "usage": accumulated_usage}
 
         if self.config.raise_errors:
@@ -1076,7 +1076,7 @@ class AIGatewayLLM(BaseLLMClient):
                 break
 
             except Exception as e:
-                self.logger.error(f"Error in stream_with_functions turn {current_turn}: {e}")
+                self._log_failure(f"{self._provider_name} stream_with_functions turn {current_turn}", e)
                 yield {"llm_response": None, "error": str(e), "usage": accumulated_usage}
                 return
 

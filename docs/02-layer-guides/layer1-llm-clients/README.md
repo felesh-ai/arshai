@@ -492,10 +492,13 @@ All of these are optional; the defaults keep the previous behaviour.
 - **`http_client`**: pass your own `httpx.AsyncClient` to share a connection
   pool. The LLM client never closes it; `timeout` still applies per request.
 - **`raise_errors=True`**: `chat()` raises `LLMRequestError` instead of
-  returning an `error` result. Its message and the failure log line contain only
-  the exception type and HTTP status code. The original exception is the
+  returning an `error` result. Its message contains only the exception type and
+  HTTP status code. The original exception is the
   `__cause__` and may contain the provider's response body, so do not log it
   blindly. Streaming is not affected.
+- **Failure logs**: with or without `raise_errors`, the log line for a failed
+  request holds the provider name, exception type and HTTP status code, never
+  the error's text. The returned `error` value still carries the full text.
 
 ```python
 import httpx

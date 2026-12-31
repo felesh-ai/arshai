@@ -205,3 +205,66 @@ async def test_raise_errors_keeps_provider_body_out_of_observability():
 
     assert recorded and SECRET not in recorded[0]
     assert isinstance(caught.value.__cause__, openai.InternalServerError)
+
+
+def _assert_content_free(caplog, llm, expected="RateLimitError (status=429)"):
+    records = [r for r in caplog.records if r.name == llm.logger.name]
+    errors = [r.getMessage() for r in records if r.levelno >= logging.ERROR]
+    assert errors and all(expected in message for message in errors)
+    for record in records:
+        assert SECRET not in logging.Formatter().format(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("method", ["chat", "stream"])
+async def test_failure_log_is_content_free_by_default(method, tools, caplog):
+    llm, _ = _llm((429, {"error": {"message": SECRET}}))
+
+    with caplog.at_level(logging.DEBUG, logger=llm.logger.name):
+        if method == "chat":
+            result = await llm.chat(_input(tools))
+        else:
+            result = [chunk async for chunk in llm.stream(_input(tools))][-1]
+
+    assert SECRET in result["error"]  # the returned value is unchanged
+    _assert_content_free(caplog, llm)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize("method", ["chat", "stream"])
+async def test_outer_failure_log_is_content_free(method, observed, caplog):
+    llm, _ = _llm()
+
+    class Observed:
+        config = SimpleNamespace(should_log_content=lambda _: False)
+
+        def is_enabled(self):
+            return True
+
+        @asynccontextmanager
+        async def observe_llm_call(self, **_):
+            yield SimpleNamespace()
+
+        observe_streaming_llm_call = observe_llm_call
+
+    async def fail(_):
+        raise ValueError(SECRET)
+
+    async def fail_stream(_):
+        raise ValueError(SECRET)
+        yield
+
+    llm._execute_chat, llm._execute_stream = fail, fail_stream
+    if observed:
+        llm.observability = Observed()
+
+    with caplog.at_level(logging.DEBUG, logger=llm.logger.name):
+        if method == "chat":
+            result = await llm.chat(_input())
+        else:
+            result = [chunk async for chunk in llm.stream(_input())][-1]
+
+    assert result["error"] == SECRET
+    _assert_content_free(caplog, llm, "ValueError")

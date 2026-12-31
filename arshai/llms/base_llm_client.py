@@ -323,6 +323,22 @@ class BaseLLMClient(ILLM, ABC):
     # FRAMEWORK METHODS - Standard implementation for all providers
     # ========================================================================
 
+    @staticmethod
+    def _content_free(error: Exception) -> LLMRequestError:
+        """Describe ``error`` by type and HTTP status code only, safe to log."""
+        if isinstance(error, LLMRequestError):
+            return error
+        status = getattr(error, "status_code", None)
+        return LLMRequestError(
+            type(error).__name__, status if isinstance(status, int) else None
+        )
+
+    def _log_failure(self, context: str, error: Exception) -> None:
+        """Log a failed request without the error's text, which may echo the request."""
+        self.logger.error(f"Error in {context}: {self._content_free(error)}")
+        # Stack frames only: a formatted exception ends with its message.
+        self.logger.debug("".join(traceback.format_tb(error.__traceback__)))
+
     def _raise_if_configured(self, error: Exception) -> None:
         """Raise ``error`` as ``LLMRequestError`` if the config has ``raise_errors``.
 
@@ -333,10 +349,7 @@ class BaseLLMClient(ILLM, ABC):
             return
         if isinstance(error, LLMRequestError):
             raise error
-        status = getattr(error, "status_code", None)
-        wrapped = LLMRequestError(
-            type(error).__name__, status if isinstance(status, int) else None
-        )
+        wrapped = self._content_free(error)
         self.logger.error(f"Error in {self._provider_name} chat: {wrapped}")
         raise wrapped from error
 
@@ -414,8 +427,7 @@ class BaseLLMClient(ILLM, ABC):
                 if failure_cause is not None:
                     e.__cause__ = failure_cause
                 self._raise_if_configured(e)
-                self.logger.error(f"Error in {self._provider_name} chat: {e}")
-                self.logger.debug(traceback.format_exc())
+                self._log_failure(f"{self._provider_name} chat", e)
                 return {
                     "llm_response": None,
                     "error": str(e),
@@ -432,8 +444,7 @@ class BaseLLMClient(ILLM, ABC):
                 return await self._execute_chat(input)
             except Exception as e:
                 self._raise_if_configured(e)
-                self.logger.error(f"Error in {self._provider_name} chat: {e}")
-                self.logger.debug(traceback.format_exc())
+                self._log_failure(f"{self._provider_name} chat", e)
                 return {
                     "llm_response": None,
                     "error": str(e),
@@ -474,8 +485,7 @@ class BaseLLMClient(ILLM, ABC):
 
         except Exception as e:
             self._raise_if_configured(e)
-            self.logger.error(f"Error in {self._provider_name} chat: {e}")
-            self.logger.debug(traceback.format_exc())
+            self._log_failure(f"{self._provider_name} chat", e)
             return {
                 "llm_response": None,
                 "error": str(e),
@@ -553,8 +563,7 @@ class BaseLLMClient(ILLM, ABC):
                         timing_data.output_value = str(response_content)
 
             except Exception as e:
-                self.logger.error(f"Error in {self._provider_name} stream: {e}")
-                self.logger.debug(traceback.format_exc())
+                self._log_failure(f"{self._provider_name} stream", e)
                 yield {
                     "llm_response": None,
                     "error": str(e),
@@ -571,8 +580,7 @@ class BaseLLMClient(ILLM, ABC):
                 async for chunk in self._execute_stream(input):
                     yield chunk
             except Exception as e:
-                self.logger.error(f"Error in {self._provider_name} stream: {e}")
-                self.logger.debug(traceback.format_exc())
+                self._log_failure(f"{self._provider_name} stream", e)
                 yield {
                     "llm_response": None,
                     "error": str(e),
@@ -616,8 +624,7 @@ class BaseLLMClient(ILLM, ABC):
                 yield chunk
 
         except Exception as e:
-            self.logger.error(f"Error in {self._provider_name} stream: {e}")
-            self.logger.debug(traceback.format_exc())
+            self._log_failure(f"{self._provider_name} stream", e)
             yield {
                 "llm_response": None,
                 "error": str(e),
