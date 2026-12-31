@@ -35,6 +35,20 @@ from arshai.observability import get_llm_observability, PackageObservabilityConf
 T = TypeVar("T")
 
 
+class LLMRequestError(Exception):
+    """A failed LLM request, raised by clients configured with ``raise_errors``.
+
+    The message holds only the original exception type and HTTP status code, so it
+    is safe to log. The original exception is available as ``__cause__`` and may
+    contain the provider's response body.
+    """
+
+    def __init__(self, error_type: str, status_code: Optional[int] = None):
+        self.status_code = status_code
+        suffix = f" (status={status_code})" if status_code is not None else ""
+        super().__init__(f"{error_type}{suffix}")
+
+
 class BaseLLMClient(ILLM, ABC):
     """
 
@@ -309,6 +323,23 @@ class BaseLLMClient(ILLM, ABC):
     # FRAMEWORK METHODS - Standard implementation for all providers
     # ========================================================================
 
+    def _raise_if_configured(self, error: Exception) -> None:
+        """Raise ``error`` as ``LLMRequestError`` if the config has ``raise_errors``.
+
+        Returns without doing anything otherwise, leaving the caller to build its
+        error result.
+        """
+        if getattr(self.config, "raise_errors", False) is not True:
+            return
+        if isinstance(error, LLMRequestError):
+            raise error
+        status = getattr(error, "status_code", None)
+        wrapped = LLMRequestError(
+            type(error).__name__, status if isinstance(status, int) else None
+        )
+        self.logger.error(f"Error in {self._provider_name} chat: {wrapped}")
+        raise wrapped from error
+
     async def chat(self, input: ILLMInput) -> Dict[str, Any]:
         """
         Framework-standardized chat method with optional LLM-friendly observability.
@@ -326,6 +357,7 @@ class BaseLLMClient(ILLM, ABC):
 
         if self.observability.is_enabled():
             # WITH observability - wrap the core logic
+            failure_cause = None
             try:
                 # Use LLM-friendly observability
                 async with self.observability.observe_llm_call(
@@ -354,7 +386,13 @@ class BaseLLMClient(ILLM, ABC):
                     }
                     
                     # Execute core chat logic
-                    result = await self._execute_chat(input)
+                    try:
+                        result = await self._execute_chat(input)
+                    except LLMRequestError as e:
+                        # The span records the traceback, so detach the cause
+                        # (it can carry the provider's body) until outside it.
+                        failure_cause, e.__cause__ = e.__cause__, None
+                        raise
                     
                     # Add response content if logging is enabled and safe
                     if (self.observability.config.should_log_content("responses") and 
@@ -373,6 +411,9 @@ class BaseLLMClient(ILLM, ABC):
                     return result
 
             except Exception as e:
+                if failure_cause is not None:
+                    e.__cause__ = failure_cause
+                self._raise_if_configured(e)
                 self.logger.error(f"Error in {self._provider_name} chat: {e}")
                 self.logger.debug(traceback.format_exc())
                 return {
@@ -390,6 +431,7 @@ class BaseLLMClient(ILLM, ABC):
             try:
                 return await self._execute_chat(input)
             except Exception as e:
+                self._raise_if_configured(e)
                 self.logger.error(f"Error in {self._provider_name} chat: {e}")
                 self.logger.debug(traceback.format_exc())
                 return {
@@ -431,6 +473,7 @@ class BaseLLMClient(ILLM, ABC):
                 return await self._chat_with_functions(input)
 
         except Exception as e:
+            self._raise_if_configured(e)
             self.logger.error(f"Error in {self._provider_name} chat: {e}")
             self.logger.debug(traceback.format_exc())
             return {

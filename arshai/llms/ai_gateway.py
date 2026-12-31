@@ -23,10 +23,12 @@ from pydantic import Field, field_validator
 
 import asyncio
 
+import httpx
 from openai import AsyncOpenAI
+from pydantic import BaseModel
 
 from arshai.core.interfaces.illm import ILLMConfig, ILLMInput
-from arshai.llms.base_llm_client import BaseLLMClient
+from arshai.llms.base_llm_client import BaseLLMClient, LLMRequestError
 from arshai.llms.utils import is_json_complete, parse_to_structure
 from arshai.llms.utils.function_execution import (
     FunctionCall,
@@ -140,6 +142,19 @@ class AIGatewayConfig(ILLMConfig):
         description="Project ID for OpenAI-style project routing"
     )
 
+    http_client: Optional[httpx.AsyncClient] = Field(
+        default=None,
+        exclude=True,
+        description="Caller-owned HTTP client to send requests through. It is never "
+                    "closed by this LLM client. ``timeout`` still applies per request."
+    )
+
+    raise_errors: bool = Field(
+        default=False,
+        description="Raise LLMRequestError from chat() instead of returning an "
+                    "'error' result."
+    )
+
     @field_validator('base_url', mode='before')
     @classmethod
     def validate_base_url(cls, v):
@@ -251,7 +266,7 @@ class AIGatewayLLM(BaseLLMClient):
         the interpreter has already begun collecting.
         """
         client = getattr(self, "_client", None)
-        if client is None:
+        if client is None or self.config.http_client is not None:
             return
 
         try:
@@ -269,7 +284,7 @@ class AIGatewayLLM(BaseLLMClient):
     async def aclose(self) -> None:
         """Close the async transport, awaiting it properly."""
         client = getattr(self, "_client", None)
-        if client is None:
+        if client is None or self.config.http_client is not None:
             return
         try:
             await client.close()
@@ -294,10 +309,21 @@ class AIGatewayLLM(BaseLLMClient):
         self.logger.info(f"Gateway endpoint: {self.config.base_url}")
         self.logger.info(f"Model: {self.config.model}")
 
+        if self.config.http_client is not None:
+            return AsyncOpenAI(
+                api_key=self.config.gateway_token,
+                base_url=self.config.base_url,
+                default_headers=headers,
+                http_client=self.config.http_client,
+                timeout=self.config.timeout,
+                max_retries=self.config.max_retries,
+                organization=self.config.organization,
+                project=self.config.project,
+            )
+
         try:
             from arshai.clients.safe_http_client import SafeHttpClientFactory
 
-            import httpx
             httpx_version = getattr(httpx, '__version__', '0.0.0')
 
             limits_config = SafeHttpClientFactory._get_safe_limits_config(httpx_version)
@@ -418,6 +444,11 @@ class AIGatewayLLM(BaseLLMClient):
         dict so callers can correlate gateway-side activity to the
         underlying provider's traces — used by the forensic video-RAG
         pipeline's audit chain.
+
+        Any field of the provider's ``usage`` object other than the three token
+        counts is passed through unmodified under ``provider_usage``; the key is
+        absent when there is none. It is not carried across the turns of a
+        multi-turn function-calling exchange.
         """
         if not hasattr(response, 'usage') or not response.usage:
             return {
@@ -440,7 +471,7 @@ class AIGatewayLLM(BaseLLMClient):
             details = usage.completion_tokens_details
             thinking_tokens = getattr(details, 'reasoning_tokens', 0) or 0
 
-        return {
+        result = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": total_tokens,
@@ -451,6 +482,25 @@ class AIGatewayLLM(BaseLLMClient):
             "request_id": getattr(response, 'id', None),
             "upstream_request_id": upstream_request_id,
         }
+
+        if isinstance(usage, BaseModel):
+            extra = usage.model_dump(
+                exclude_unset=True,
+                exclude={"prompt_tokens", "completion_tokens", "total_tokens"},
+            )
+            if extra:
+                result["provider_usage"] = extra
+
+        return result
+
+    @staticmethod
+    def _with_finish_reason(result: Dict[str, Any], response: Any) -> Dict[str, Any]:
+        """Add the provider's ``finish_reason`` to ``result`` when it gave one."""
+        choices = getattr(response, "choices", None)
+        reason = getattr(choices[0], "finish_reason", None) if choices else None
+        if isinstance(reason, str):
+            result["finish_reason"] = reason
+        return result
 
     def _create_openai_messages(self, input: ILLMInput) -> List[Dict[str, Any]]:
         """
@@ -716,11 +766,18 @@ class AIGatewayLLM(BaseLLMClient):
             if tool_calls:
                 _, structured_response = self._process_function_calls_for_orchestrator(tool_calls, input)
                 if structured_response is not None:
-                    return {"llm_response": structured_response, "usage": usage}
-            return {"llm_response": f"Failed to generate structured response", "usage": usage}
+                    return self._with_finish_reason(
+                        {"llm_response": structured_response, "usage": usage}, response
+                    )
+            return self._with_finish_reason(
+                {"llm_response": f"Failed to generate structured response", "usage": usage},
+                response,
+            )
 
         message = response.choices[0].message
-        return {"llm_response": message.content, "usage": usage}
+        return self._with_finish_reason(
+            {"llm_response": message.content, "usage": usage}, response
+        )
 
     async def _chat_with_functions(self, input: ILLMInput) -> Dict[str, Any]:
         """Handle complex chat with tools and/or background tasks."""
@@ -772,7 +829,10 @@ class AIGatewayLLM(BaseLLMClient):
                     function_calls, structured_response = self._process_function_calls_for_orchestrator(tool_calls, input)
 
                     if structured_response is not None:
-                        return {"llm_response": structured_response, "usage": accumulated_usage}
+                        return self._with_finish_reason(
+                            {"llm_response": structured_response, "usage": accumulated_usage},
+                            response,
+                        )
 
                     if function_calls:
                         execution_input = FunctionExecutionInput(
@@ -790,15 +850,24 @@ class AIGatewayLLM(BaseLLMClient):
                             continue
 
                 if input.structure_type:
-                    return {"llm_response": "Failed to generate structured response", "usage": accumulated_usage}
+                    return self._with_finish_reason(
+                        {"llm_response": "Failed to generate structured response", "usage": accumulated_usage},
+                        response,
+                    )
 
                 if message.content:
-                    return {"llm_response": message.content, "usage": accumulated_usage}
+                    return self._with_finish_reason(
+                        {"llm_response": message.content, "usage": accumulated_usage},
+                        response,
+                    )
 
             except Exception as e:
+                self._raise_if_configured(e)
                 self.logger.error(f"Error in chat_with_functions turn {current_turn}: {e}")
                 return {"llm_response": None, "error": str(e), "usage": accumulated_usage}
 
+        if self.config.raise_errors:
+            raise LLMRequestError("Maximum function calling turns reached")
         return {"llm_response": None, "error": "Maximum function calling turns reached", "usage": accumulated_usage}
 
     def _add_function_results_to_messages(self, execution_result: Dict, messages: List[Dict]) -> None:
