@@ -485,17 +485,22 @@ All of these are optional; the defaults keep the previous behaviour.
 - **Extra usage fields**: anything in the provider's `usage` object besides the
   three token counts (cached-token details, a cost figure, ...) is available
   unmodified in `response["usage"]["provider_usage"]`. The key is absent when
-  there is nothing extra, and is not carried across the turns of a multi-turn
-  function-calling exchange.
+  there is nothing extra. When a function-calling exchange takes more than one
+  model turn, `provider_usage` holds the last turn's fields and
+  `response["usage"]["provider_usage_turns"]` lists every turn's in order (an
+  empty dict for a turn that reported none). The fields are never summed.
 - **`finish_reason`**: non-streaming `chat()` results include
   `response["finish_reason"]` when the provider gave one.
 - **`http_client`**: pass your own `httpx.AsyncClient` to share a connection
   pool. The LLM client never closes it; `timeout` still applies per request.
 - **`raise_errors=True`**: `chat()` raises `LLMRequestError` instead of
-  returning an `error` result. Its message and the failure log line contain only
-  the exception type and HTTP status code. The original exception is the
+  returning an `error` result. Its message contains only the exception type and
+  HTTP status code. The original exception is the
   `__cause__` and may contain the provider's response body, so do not log it
   blindly. Streaming is not affected.
+- **Failure logs**: with or without `raise_errors`, the log line for a failed
+  request holds the provider name, exception type and HTTP status code, never
+  the error's text. The returned `error` value still carries the full text.
 
 ```python
 import httpx

@@ -447,8 +447,8 @@ class AIGatewayLLM(BaseLLMClient):
 
         Any field of the provider's ``usage`` object other than the three token
         counts is passed through unmodified under ``provider_usage``; the key is
-        absent when there is none. It is not carried across the turns of a
-        multi-turn function-calling exchange.
+        absent when there is none. For multi-turn function-calling exchanges see
+        ``_apply_turn_provider_usage``.
         """
         if not hasattr(response, 'usage') or not response.usage:
             return {
@@ -802,6 +802,7 @@ class AIGatewayLLM(BaseLLMClient):
 
         current_turn = 0
         accumulated_usage = None
+        turn_provider_usage = []
 
         while current_turn < input.max_turns:
             self.logger.info(f"Function calling turn: {current_turn}")
@@ -816,9 +817,12 @@ class AIGatewayLLM(BaseLLMClient):
                 response = await self._client.chat.completions.create(**kwargs)
                 self.logger.info(f"Response time: {time.time() - start_time:.2f}s")
 
+                turn_provider_usage.append({})
                 if hasattr(response, "usage") and response.usage:
                     current_usage = self._extract_and_standardize_usage(response)
                     accumulated_usage = self._accumulate_usage_safely(current_usage, accumulated_usage)
+                    turn_provider_usage[-1] = current_usage.get("provider_usage", {})
+                self._apply_turn_provider_usage(accumulated_usage, turn_provider_usage)
 
                 message = response.choices[0].message
 
@@ -861,9 +865,12 @@ class AIGatewayLLM(BaseLLMClient):
                         response,
                     )
 
+                # No answer and nothing to wait for: this pass still counts.
+                current_turn += 1
+
             except Exception as e:
                 self._raise_if_configured(e)
-                self.logger.error(f"Error in chat_with_functions turn {current_turn}: {e}")
+                self._log_failure(f"{self._provider_name} chat_with_functions turn {current_turn}", e)
                 return {"llm_response": None, "error": str(e), "usage": accumulated_usage}
 
         if self.config.raise_errors:
@@ -978,6 +985,7 @@ class AIGatewayLLM(BaseLLMClient):
 
         current_turn = 0
         accumulated_usage = None
+        turn_provider_usage = []
 
         while current_turn < input.max_turns:
             self.logger.info(f"Stream function calling turn: {current_turn}")
@@ -990,12 +998,15 @@ class AIGatewayLLM(BaseLLMClient):
                 streaming_state = StreamingExecutionState()
                 collected_text = ""
                 tool_calls_in_progress = {}
+                turn_provider_usage.append({})
 
                 stream = await self._client.chat.completions.create(**kwargs)
                 async for chunk in stream:
                     if hasattr(chunk, 'usage') and chunk.usage is not None:
                         current_usage = self._extract_and_standardize_usage(chunk)
                         accumulated_usage = self._accumulate_usage_safely(current_usage, accumulated_usage)
+                        if "provider_usage" in current_usage:
+                            turn_provider_usage[-1] = current_usage["provider_usage"]
 
                     if not chunk.choices:
                         continue
@@ -1063,6 +1074,8 @@ class AIGatewayLLM(BaseLLMClient):
                                     except Exception as e:
                                         self.logger.error(f"Progressive execution failed: {e}")
 
+                self._apply_turn_provider_usage(accumulated_usage, turn_provider_usage)
+
                 # Gather progressive results
                 if streaming_state.active_function_tasks:
                     execution_result = await self._gather_progressive_results(streaming_state.active_function_tasks)
@@ -1076,7 +1089,7 @@ class AIGatewayLLM(BaseLLMClient):
                 break
 
             except Exception as e:
-                self.logger.error(f"Error in stream_with_functions turn {current_turn}: {e}")
+                self._log_failure(f"{self._provider_name} stream_with_functions turn {current_turn}", e)
                 yield {"llm_response": None, "error": str(e), "usage": accumulated_usage}
                 return
 
