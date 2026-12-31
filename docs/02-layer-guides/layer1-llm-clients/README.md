@@ -478,6 +478,40 @@ config = AIGatewayConfig(
 )
 ```
 
+#### Results, shared HTTP client and raised errors
+
+All of these are optional; the defaults keep the previous behaviour.
+
+- **Extra usage fields**: anything in the provider's `usage` object besides the
+  three token counts (cached-token details, a cost figure, ...) is available
+  unmodified in `response["usage"]["provider_usage"]`. The key is absent when
+  there is nothing extra, and is not carried across the turns of a multi-turn
+  function-calling exchange.
+- **`finish_reason`**: non-streaming `chat()` results include
+  `response["finish_reason"]` when the provider gave one.
+- **`http_client`**: pass your own `httpx.AsyncClient` to share a connection
+  pool. The LLM client never closes it; `timeout` still applies per request.
+- **`raise_errors=True`**: `chat()` raises `LLMRequestError` instead of
+  returning an `error` result. Its message and the failure log line contain only
+  the exception type and HTTP status code. The original exception is the
+  `__cause__` and may contain the provider's response body, so do not log it
+  blindly. Streaming is not affected.
+
+```python
+import httpx
+from arshai.llms.base_llm_client import LLMRequestError
+
+http_client = httpx.AsyncClient()
+client = AIGatewayLLM(AIGatewayConfig(
+    model="gpt-4o", http_client=http_client, raise_errors=True,
+))
+
+try:
+    response = await client.chat(llm_input)
+except LLMRequestError as e:
+    print(e.status_code)
+```
+
 ### Cloudflare AI Gateway Configuration (BYOK) - DEPRECATED
 
 ⚠️ **DEPRECATED**: Use `AIGatewayLLM` instead. This client will be removed in a future version.
