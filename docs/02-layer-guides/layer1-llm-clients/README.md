@@ -485,8 +485,10 @@ All of these are optional; the defaults keep the previous behaviour.
 - **Extra usage fields**: anything in the provider's `usage` object besides the
   three token counts (cached-token details, a cost figure, ...) is available
   unmodified in `response["usage"]["provider_usage"]`. The key is absent when
-  there is nothing extra, and is not carried across the turns of a multi-turn
-  function-calling exchange.
+  there is nothing extra. When a function-calling exchange takes more than one
+  model turn, `provider_usage` holds the last turn's fields and
+  `response["usage"]["provider_usage_turns"]` lists every turn's in order (an
+  empty dict for a turn that reported none). The fields are never summed.
 - **`finish_reason`**: non-streaming `chat()` results include
   `response["finish_reason"]` when the provider gave one.
 - **`http_client`**: pass your own `httpx.AsyncClient` to share a connection

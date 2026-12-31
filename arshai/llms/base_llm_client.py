@@ -969,6 +969,24 @@ class BaseLLMClient(ILLM, ABC):
             "request_id": current_usage.get("request_id", accumulated_usage.get("request_id"))
         }
 
+    @staticmethod
+    def _apply_turn_provider_usage(
+        usage: Optional[Dict[str, Any]], turns: List[Dict[str, Any]]
+    ) -> None:
+        """Set the provider's extra usage fields on a multi-turn ``usage``.
+
+        ``turns`` holds one dict per model turn so far. ``provider_usage`` is the
+        last turn's and ``provider_usage_turns`` lists all of them; neither is
+        summed. A single turn is left as it is.
+        """
+        if usage is None or len(turns) < 2:
+            return
+        usage.pop("provider_usage", None)
+        if turns[-1]:
+            usage["provider_usage"] = turns[-1]
+        if any(turns):
+            usage["provider_usage_turns"] = list(turns)
+
     # ========================================================================
     # CONTEXT MANAGER SUPPORT
     # ========================================================================

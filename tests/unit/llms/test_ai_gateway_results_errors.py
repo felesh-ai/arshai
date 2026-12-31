@@ -3,6 +3,7 @@
 All requests go through ``httpx.MockTransport``; nothing touches the network.
 """
 
+import json
 import logging
 import traceback
 from contextlib import asynccontextmanager
@@ -44,6 +45,9 @@ def _llm(*responses, **config):
 
     def handler(request):
         status, body = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(body, str):
+            headers = {"content-type": "text/event-stream"}
+            return httpx.Response(status, text=body, headers=headers)
         return httpx.Response(status, json=body)
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -268,3 +272,74 @@ async def test_outer_failure_log_is_content_free(method, observed, caplog):
 
     assert result["error"] == SECRET
     _assert_content_free(caplog, llm, "ValueError")
+
+
+TOOL_CALL = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": '{"key": "k"}'},
+        }
+    ],
+}
+
+
+def _turn(extra, message=None):
+    return (200, _completion(usage={**BASE_USAGE, **extra}, message=message))
+
+
+def _stream_turn(extra, delta):
+    chunk = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m"}
+    events = [
+        {**chunk, "choices": [{"index": 0, "delta": delta}]},
+        {**chunk, "choices": [], "usage": {**BASE_USAGE, **extra}},
+    ]
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    return (200, body)
+
+
+async def _exchange(method, first, second):
+    if method == "chat":
+        llm, _ = _llm(_turn(first, TOOL_CALL), _turn(second))
+        return (await llm.chat(_input(tools=True)))["usage"]
+    call = {**TOOL_CALL["tool_calls"][0], "index": 0}
+    llm, _ = _llm(
+        _stream_turn(first, {"tool_calls": [call]}),
+        _stream_turn(second, {"content": "hi"}),
+    )
+    return [chunk async for chunk in llm.stream(_input(tools=True))][-1]["usage"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat", "stream"])
+@pytest.mark.parametrize(
+    "first, second", [({"cost": 1}, {"cost": 2}), ({"cost": 1}, {}), ({}, {"cost": 2})]
+)
+async def test_provider_usage_across_turns(method, first, second):
+    usage = await _exchange(method, first, second)
+
+    assert usage["provider_usage_turns"] == [first, second]
+    assert usage.get("provider_usage") == (second or None)
+    assert usage["total_tokens"] == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat", "stream"])
+async def test_no_provider_usage_keys_across_turns_when_nothing_extra(method):
+    usage = await _exchange(method, {}, {})
+
+    assert "provider_usage" not in usage
+    assert "provider_usage_turns" not in usage
+
+
+@pytest.mark.asyncio
+async def test_single_turn_has_no_per_turn_list():
+    llm, _ = _llm(_turn({"cost": 1}))
+
+    usage = (await llm.chat(_input(tools=True)))["usage"]
+
+    assert usage["provider_usage"] == {"cost": 1}
+    assert "provider_usage_turns" not in usage
