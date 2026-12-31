@@ -343,3 +343,38 @@ async def test_single_turn_has_no_per_turn_list():
 
     assert usage["provider_usage"] == {"cost": 1}
     assert "provider_usage_turns" not in usage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message, background",
+    [
+        ({"role": "assistant", "content": ""}, False),
+        (TOOL_CALL, True),  # background calls only, no content
+    ],
+)
+async def test_function_loop_stops_at_max_turns(message, background):
+    llm, _ = _llm()
+    calls = []
+
+    async def create(**_):
+        calls.append(1)
+        if len(calls) > 3:  # guard: fail fast instead of looping forever
+            raise RuntimeError("loop did not stop")
+        return openai.types.chat.ChatCompletion.model_validate(
+            _completion(finish_reason="length", message=message)
+        )
+
+    llm._client.chat.completions.create = create
+    llm_input = ILLMInput(
+        system_prompt="s",
+        user_message=PROMPT,
+        regular_functions={} if background else {"lookup": lookup},
+        background_tasks={"lookup": lookup} if background else {},
+        max_turns=3,
+    )
+
+    result = await llm.chat(llm_input)
+
+    assert result["error"] == "Maximum function calling turns reached"
+    assert len(calls) == 3

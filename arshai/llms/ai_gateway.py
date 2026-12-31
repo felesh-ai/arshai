@@ -865,6 +865,9 @@ class AIGatewayLLM(BaseLLMClient):
                         response,
                     )
 
+                # No answer and nothing to wait for: this pass still counts.
+                current_turn += 1
+
             except Exception as e:
                 self._raise_if_configured(e)
                 self._log_failure(f"{self._provider_name} chat_with_functions turn {current_turn}", e)
